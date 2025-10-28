@@ -1,0 +1,16 @@
+{
+  "name": "secure-app-sample",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node -e \"process.exit(0)\"",
+    "lint": "node -e \"process.exit(0)\"",
+    "audit": "npm audit --audit-level=high || true"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "helmet": "^7.0.0"
+  }
+}

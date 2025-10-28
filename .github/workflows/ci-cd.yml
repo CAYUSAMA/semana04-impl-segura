@@ -1,0 +1,118 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  packages: write
+  id-token: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  sast:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep SAST (OWASP Top 10)
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: "p/owasp-top-ten"
+          publishToken: ${{ secrets.SEMGREP_APP_TOKEN }}
+        continue-on-error: true
+
+  dep_scan:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - run: npm audit --audit-level=high --json > npm-audit.json || true
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit
+          path: npm-audit.json
+
+  build_publish:
+    runs-on: ubuntu-latest
+    needs: [sast, dep_scan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}/secure-app-sample:${{ github.sha }}
+
+  deploy_staging:
+    runs-on: ubuntu-latest
+    needs: build_publish
+    environment:
+      name: staging
+    outputs:
+      url: ${{ steps.set_url.outputs.url }}
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          script: |
+            docker login ghcr.io -u ${{ github.actor }} -p ${{ secrets.GITHUB_TOKEN }}
+            docker pull ghcr.io/${{ github.repository }}/secure-app-sample:${{ github.sha }}
+            docker rm -f secure-app || true
+            docker run -d --name secure-app -p 80:3000                   --env-file /opt/secure-app/.env                   --restart unless-stopped                   ghcr.io/${{ github.repository }}/secure-app-sample:${{ github.sha }}
+      - name: Set URL
+        id: set_url
+        run: echo "url=http://${{ secrets.STAGING_HOST }}" >> "$GITHUB_OUTPUT"
+
+  smoke_test:
+    runs-on: ubuntu-latest
+    needs: deploy_staging
+    steps:
+      - name: Wait for app
+        run: |
+          URL="${{ needs.deploy_staging.outputs.url }}/health"
+          for i in {1..30}; do
+            echo "Probing $URL (attempt $i)"
+            if curl -sf "$URL" > /dev/null; then exit 0; fi
+            sleep 5
+          done
+          echo "App not healthy" && exit 1
